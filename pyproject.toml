@@ -7,7 +7,10 @@ authors = [
     { name = "savpx", email = "zloymidastv@gmail.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "numpy>=2.5.5",
+    "playwright>=1.65.2",
+]
 
 [project.scripts]
 dino-game = "dino_game:main"
