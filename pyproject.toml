@@ -10,7 +10,6 @@ requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.5.5",
     "playwright>=1.65.2",
-    "torch>=2.15.0",
 ]
 
 [project.scripts]
