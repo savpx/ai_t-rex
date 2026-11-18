@@ -1,0 +1,84 @@
+# NEAT parameters for the dino.
+# 12 inputs - environment sensors, 3 outputs - actions (run / jump / duck).
+# NOTE: keep this file ASCII-only. neat-python reads it with the default
+# locale encoding (cp1251 on Windows), so non-ASCII comments break parsing.
+
+[NEAT]
+# Population must be noticeably larger than species_count * min_species_size,
+# otherwise reproduction.py cannot distribute genomes across species:
+#   min_species_size = max(min_species_size, elitism)
+# 30+ species * 2 members no longer fit into the previous pop_size = 60.
+pop_size = 200
+fitness_criterion = max
+fitness_threshold = 1000000000.0
+reset_on_extinction = True
+no_fitness_termination = False
+
+[DefaultGenome]
+num_inputs = 12
+num_outputs = 3
+num_hidden = 0
+feed_forward = True
+compatibility_disjoint_coefficient = 1.0
+compatibility_weight_coefficient = 0.5
+conn_add_prob = 0.6
+conn_delete_prob = 0.3
+node_add_prob = 0.35
+node_delete_prob = 0.15
+single_structural_mutation = False
+structural_mutation_surer = default
+initial_connection = full_direct
+activation_default = tanh
+activation_options = tanh relu sigmoid
+activation_mutate_rate = 0.1
+aggregation_default = sum
+aggregation_options = sum mean max
+aggregation_mutate_rate = 0.1
+bias_init_mean = 0.0
+bias_init_stdev = 1.0
+bias_init_type = gaussian
+bias_replace_rate = 0.1
+bias_mutate_rate = 0.7
+bias_mutate_power = 0.5
+bias_max_value = 30.0
+bias_min_value = -30.0
+response_init_mean = 1.0
+response_init_stdev = 0.0
+response_init_type = gaussian
+response_replace_rate = 0.1
+response_mutate_rate = 0.0
+response_mutate_power = 0.0
+response_max_value = 30.0
+response_min_value = -30.0
+weight_init_mean = 0.0
+weight_init_stdev = 0.8
+weight_init_type = gaussian
+weight_replace_rate = 0.1
+weight_mutate_rate = 0.8
+weight_mutate_power = 0.8
+weight_max_value = 30.0
+weight_min_value = -30.0
+enabled_default = True
+enabled_mutate_rate = 0.01
+
+[DefaultSpeciesSet]
+# 1.5 was too soft: almost every genome opened its own species
+# (22-23 species by generation 18). 5.0 was the other extreme:
+# the whole population collapsed into a single species, so crossover
+# had no diversity to work with. 2.5 should give a handful of species.
+compatibility_threshold = 2.5
+
+[DefaultStagnation]
+species_fitness_func = max
+max_stagnation = 20
+# 1 instead of 2: species_elitism keeps weak species alive and inflates
+# the minimum population required to satisfy per-species minima.
+species_elitism = 1
+
+[DefaultReproduction]
+# elitism = 1 -> effective min_species_size = max(1, elitism) = 1.
+# With elitism = 2 every species required at least 2 members, which caused
+# "could not match pop_size" once there were too many species.
+elitism = 1
+survival_threshold = 0.3
+min_species_size = 1
