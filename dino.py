@@ -1,18 +1,3 @@
-"""Обучение динозавра из Chrome-игры нейросетью NEAT.
-
-Что изменилось по сравнению с Q-таблицей:
-  * вместо таблицы состояний - нейросеть, которую эволюционирует NEAT
-    (neat-python): топология и веса подбираются сами;
-  * обучение идёт асинхронно в нескольких процессах Google Chrome
-    одновременно (по умолчанию 10), поэтому поколение считается быстро;
-  * сеть исполняется прямо в браузере на JavaScript, а не по одному
-    кадру через Python. Это та же математика, что и в neat-python
-    (проверено на совпадение до 1e-12), но в сотни раз быстрее.
-
-Управление: 3 выхода сети вместо 2 действий Q-таблицы:
-0 - ничего, 1 - прыжок, 2 - присесть.
-"""
-
 import argparse
 import asyncio
 import copy
@@ -22,6 +7,7 @@ import pickle
 import random
 import sys
 import time
+from itertools import count
 
 import neat
 import neat.nn
@@ -41,42 +27,37 @@ CONFIG_FILE = os.path.join(BASE_DIR, "neat_config.txt")
 CHECKPOINT_FILE = os.path.join(BASE_DIR, "neat-checkpoint.pkl")
 BEST_FILE = os.path.join(BASE_DIR, "best_genome.pkl")
 
-TRAIN_MODE = True        # True - обучение, False - только показать лучшего
+TRAIN_MODE = False         # True - обучение, False - только показать лучшего
 LOAD_MODEL = True          # продолжать с сохранения, если файл есть
-SAVE_MODEL = True          # сохранять чекпоинт и лучший геном
+SAVE_MODEL = False          # сохранять чекпоинт и лучший геном
 
-GENERATIONS = 500         # сколько поколений считать
-GAMES = 12               # сколько браузеров Chrome работают параллельно
+GENERATIONS = 100         # сколько поколений считать
+GAMES =  15              # сколько браузеров Chrome работают параллельно
 HEADLESS = True            # True - браузеры обучения не видны
 MAX_STEPS = 10000000          # предел кадров на один забег (защита от вечного бега)
 OBSTACLE_BONUS = 150.0     # премия за каждое пройденное препятствие
 
-# Игра считает дистанцию в пикселях, а на табло показывает её же, умноженную
-# на этот коэффициент (DistanceMeter.config.COEFFICIENT). 53991 пикселей -
-# это 1350 очков на экране. Внутри обучения оставляем пиксели (так уже
-# посчитаны сохранённые рекорды), а в консоль выводим очки.
+
 DISTANCE_COEFFICIENT = 0.025
 EPISODE_TIMEOUT = 100000.0    # страховка: сколько ждать один забег, секунд
 
-# Показ идёт в реальном времени: один кадр физики на один кадр экрана
-# (60 fps), как будто играет живой человек.
-DEMO_RUNS = 5              # сколько забегов показать в режиме демонстрации
-DEMO_MAX_STEPS = 10000000000      # предел кадров на один забег (~100 с при 60 fps)
 
-# Показы поверх обучения. По умолчанию выключены: обучение идёт быстро
-# и невидимо, а смотреть нужно итог.
+CHUNK_FRAMES = 250_000        # кадров за один вызов браузера
+CHUNK_TIMEOUT = 120.0         # страховка на одну порцию, секунд
+PAGE_RECYCLE_EPISODES = 1000  # пересоздавать страницу каждые N забегов (0 - выкл.)
+
+
+DEMO_RUNS = 5              # сколько забегов показать в режиме демонстрации
+DEMO_MAX_STEPS = 500000      # предел кадров на один забег (~100 с при 60 fps)
+
 SHOW_EVERY = 0             # показывать рекордсмена раз в N поколений
 SHOW_RUNS = 1              # сколько забегов показывать за один показ
 SHOW_TIMEOUT = 1000000.0       # страховка на один показ, секунд
 
-# Итоговый показ после обучения: одно видимое окно с рекордсменом.
-SHOW_FINAL = True          # True - показать лучшего динозавра в конце
+SHOW_FINAL = False          # True - показать лучшего динозавра в конце
 FINAL_RUNS = 2             # сколько забегов показать в итоге
 
-# Рисовать игру в окнах во время обучения. Отключаем: при скорости
-# десятки тысяч кадров в секунду картинка всё равно не читается, а
-# отрисовка замедляет обучение примерно в три раза. Для наблюдения
-# используйте SHOW_EVERY - он не тормозит обучение.
+
 DRAW_WHILE_TRAINING = False
 
 # --------------------------------------------------------------------------
@@ -131,10 +112,18 @@ SETUP_JS = r"""
         ].forEach(function (name) { ctx[name] = function () {}; });
     }
 
+    // --- Звук в обучении не нужен. ---
+    // Каждый playSound создаёт AudioBufferSourceNode в графе WebAudio;
+    // на длинных забегах это лишняя нативная память и работа.
+    if (opts.muteSound) {
+        runner.playSound = function () {};
+    }
+
     runner.config.CLEAR_TIME = opts.clearTime || 500;
 
     // --- Активации и агрегации: точные копии neat-python 2.0. ---
     const clampZ = function (z, k) { return Math.max(-60.0, Math.min(60.0, k * z)); };
+    const rel = function (x) { return Math.min(1, Math.max(0, x)); };
     window.__act = {
         tanh: function (z) { return Math.tanh(clampZ(z, 2.5)); },
         sigmoid: function (z) { return 1.0 / (1.0 + Math.exp(-clampZ(z, 5.0))); },
@@ -187,9 +176,27 @@ SETUP_JS = r"""
     };
 
     // --- Сеть приходит из Python как список нейронов в топологическом порядке. ---
+    // Горячий цикл не должен каждый кадр искать агрегацию по имени и
+    // создавать массивы: коды и функции готовим один раз на установке сети.
+    const AGG_SUM = 0, AGG_MEAN = 1, AGG_MAX = 2, AGG_MIN = 3;
+    const AGG_KIND = { sum: AGG_SUM, mean: AGG_MEAN, max: AGG_MAX, min: AGG_MIN };
     window.__net = null;
     window.__values = {};
+    window.__senseBuf = [];
+    window.__outBuf = [];
     window.__installNet = function (net) {
+        const nodes = net.nodes;
+        for (let n = 0; n < nodes.length; n++) {
+            const node = nodes[n];
+            node.kind = AGG_KIND[node.agg];
+            if (node.kind === undefined) node.kind = -1;   // редкая агрегация
+            node.fn = window.__act[node.act];
+        }
+        window.__senseBuf = new Array(net.inputs.length);
+        window.__outBuf = new Array(net.outputs.length);
+        // Старые значения не нужны: каждый кадр сеть пересчитывает всё
+        // заново. Без сброса объект копил бы id узлов всех прошлых сетей.
+        window.__values = {};
         window.__net = net;
         return true;
     };
@@ -203,15 +210,48 @@ SETUP_JS = r"""
         for (let n = 0; n < nodes.length; n++) {
             const node = nodes[n];
             const links = node.links;
-            const ins = new Array(links.length);
-            for (let i = 0; i < links.length; i++) {
-                ins[i] = (values[links[i][0]] || 0.0) * links[i][1];
+            const len = links.length;
+            let s = 0.0;
+            if (node.kind === AGG_SUM) {
+                for (let i = 0; i < len; i++) {
+                    s += (values[links[i][0]] || 0.0) * links[i][1];
+                }
+            } else if (node.kind === AGG_MEAN) {
+                if (len) {
+                    for (let i = 0; i < len; i++) {
+                        s += (values[links[i][0]] || 0.0) * links[i][1];
+                    }
+                    s /= len;
+                }
+            } else if (node.kind === AGG_MAX) {
+                if (len) {
+                    s = -Infinity;
+                    for (let i = 0; i < len; i++) {
+                        const v = (values[links[i][0]] || 0.0) * links[i][1];
+                        if (v > s) s = v;
+                    }
+                }
+            } else if (node.kind === AGG_MIN) {
+                if (len) {
+                    s = Infinity;
+                    for (let i = 0; i < len; i++) {
+                        const v = (values[links[i][0]] || 0.0) * links[i][1];
+                        if (v < s) s = v;
+                    }
+                }
+            } else {
+                // product / maxabs / median в конфиге не используются,
+                // но старый путь оставляем для совместимости.
+                const ins = new Array(len);
+                for (let i = 0; i < len; i++) {
+                    ins[i] = (values[links[i][0]] || 0.0) * links[i][1];
+                }
+                s = window.__agg[node.agg](ins);
             }
-            const s = window.__agg[node.agg](ins);
-            values[node.id] = window.__act[node.act](node.bias + node.resp * s);
+            values[node.id] = node.fn(node.bias + node.resp * s);
         }
         const outs = net.outputs;
-        const res = new Array(outs.length);
+        const res = window.__outBuf;
         for (let i = 0; i < outs.length; i++) res[i] = values[outs[i]];
         return res;
     };
@@ -234,25 +274,40 @@ SETUP_JS = r"""
     window.__sense = function () {
         const r = window.Runner.instance_;
         const t = r.tRex;
-        const ahead = window.__ahead();
-        const a = ahead.length > 0 ? ahead[0] : null;
-        const b = ahead.length > 1 ? ahead[1] : null;
+        // Один проход по препятствиям без промежуточных массивов:
+        // ищем ближайшие два, которые ещё не остались позади.
+        const obs = r.horizon.obstacles;
+        const dinoX = t.xPos;
+        let a = null;
+        let b = null;
+        for (let i = 0; i < obs.length; i++) {
+            const o = obs[i];
+            if (o.xPos + o.width >= dinoX) {
+                if (a === null) {
+                    a = o;
+                } else {
+                    b = o;
+                    break;
+                }
+            }
+        }
         const type = a ? a.typeConfig.type : "";
-        const rel = function (x) { return Math.min(1, Math.max(0, x)); };
-        return [
-            a ? rel((a.xPos - t.xPos) / 400) : 1,                 // 1 дистанция до препятствия
-            a ? Math.min(1, a.width / 100) : 0,                   // 2 ширина
-            a ? Math.min(1, a.yPos / 150) : 0,                    // 3 высота препятствия
-            a ? Math.min(1, a.typeConfig.height / 60) : 0,        // 4 габарит
-            type === "CACTUS_SMALL" ? 1 : 0,                      // 5 кактус малый
-            type === "CACTUS_LARGE" ? 1 : 0,                      // 6 кактус большой
-            type === "PTERODACTYL" ? 1 : 0,                       // 7 птеродактиль
-            b ? rel((b.xPos - t.xPos) / 400) : 1,                 // 8 дистанция до второго
-            a ? Math.min(1, a.gap / 400) : 1,                     // 9 зазор после первого
-            rel((t.groundYPos - t.yPos) / 100),                   // 10 высота прыжка
-            t.jumping ? 1 : 0,                                    // 11 в прыжке
-            Math.min(1, r.currentSpeed / 13)                      // 12 скорость игры
-        ];
+        // Буфер переиспользуется: на 10 млн кадров это миллионы
+        // сэкономленных массивов и меньше работы сборщику мусора.
+        const buf = window.__senseBuf;
+        buf[0] = a ? rel((a.xPos - t.xPos) / 400) : 1;            // 1 дистанция до препятствия
+        buf[1] = a ? Math.min(1, a.width / 100) : 0;              // 2 ширина
+        buf[2] = a ? Math.min(1, a.yPos / 150) : 0;               // 3 высота препятствия
+        buf[3] = a ? Math.min(1, a.typeConfig.height / 60) : 0;   // 4 габарит
+        buf[4] = type === "CACTUS_SMALL" ? 1 : 0;                 // 5 кактус малый
+        buf[5] = type === "CACTUS_LARGE" ? 1 : 0;                 // 6 кактус большой
+        buf[6] = type === "PTERODACTYL" ? 1 : 0;                  // 7 птеродактиль
+        buf[7] = b ? rel((b.xPos - t.xPos) / 400) : 1;            // 8 дистанция до второго
+        buf[8] = a ? Math.min(1, a.gap / 400) : 1;                // 9 зазор после первого
+        buf[9] = rel((t.groundYPos - t.yPos) / 100);              // 10 высота прыжка
+        buf[10] = t.jumping ? 1 : 0;                              // 11 в прыжке
+        buf[11] = Math.min(1, r.currentSpeed / 13);               // 12 скорость игры
+        return buf;
     };
 
     // --- Решение сети превращаем в нажатие. ---
@@ -350,48 +405,64 @@ SETUP_JS = r"""
         window.__track();               // и после него
     };
 
+    // --- Забег порциями. ---
+    // Обучение устанавливает сеть один раз, а кадры гоняет порциями:
+    // страница не блокируется на миллионы кадров подряд, и между
+    // вызовами браузер успевает собрать мусор.
+    window.__label = "";
+    window.__startEpisode = function (net, label) {
+        window.__installNet(net);
+        window.__label = label || "";
+        window.__reset();
+        return true;
+    };
+    window.__runFrames = function (maxFrames) {
+        const r = window.Runner.instance_;
+        const dt = 1000 / 60;
+        const applyAction = window.__applyAction;
+        const advance = window.__advance;
+        let frames = 0;
+        for (let i = 0; i < maxFrames; i++) {
+            applyAction();
+            advance(dt);
+            frames++;
+            if (r.crashed) break;
+        }
+        const distance = window.__realDistance();
+        document.title = (window.__label || "") + ": " +
+            Math.round(distance) + " / " + window.__passed;
+        return {
+            frames: frames,
+            crashed: !!r.crashed,
+            distance: distance,          // в единицах табло
+            rawDistance: r.distanceRan,  // в пикселях игры (для fitness)
+            passed: window.__passed,
+            speed: r.currentSpeed
+        };
+    };
+
     return "OK";
 }
 """
 
-# Один забег целиком внутри браузера.
+# Один забег целиком внутри браузера (отладочный/совместимый путь).
 RUN_EPISODE_JS = r"""
 (args) => {
-    window.__installNet(args.net);
-    window.__reset();
-
-    const r = window.Runner.instance_;
-    const dt = 1000 / 60;
-    let frames = 0;
-
-    for (let i = 0; i < args.maxFrames; i++) {
-        window.__applyAction();
-        window.__advance(dt);
-        frames++;
-        if (r.crashed) break;
-    }
-
-    const rawDistance = r.distanceRan;
-    const distance = window.__realDistance();
-    document.title = args.label + ": " + Math.round(distance) +
-        " / " + window.__passed;
-
-    return {
-        frames: frames,
-        crashed: !!r.crashed,
-        distance: distance,          // в единицах табло
-        rawDistance: rawDistance,    // в пикселях игры (для fitness)
-        passed: window.__passed,
-        speed: r.currentSpeed
-    };
+    window.__startEpisode(args.net, args.label);
+    return window.__runFrames(args.maxFrames);
 }
 """
 
-# Разворот игрового поля. Штатно это делает playIntro() через CSS-анимацию
-# и setArcadeMode(); при прямом старте intro пропускается, поэтому
-# контейнер остался бы шириной в один динозавр (44 px).
-# setArcadeMode() здесь НЕ вызываем: он масштабирует канвас 600x150 под
-# размер окна, из-за чего игра выглядит и ощущается быстрее, чем есть.
+# Рабочий путь обучения: старт забега, затем порции кадров.
+START_EPISODE_JS = r"""
+(args) => window.__startEpisode(args.net, args.label)
+"""
+
+RUN_CHUNK_JS = r"""
+(maxFrames) => window.__runFrames(maxFrames)
+"""
+
+
 EXPAND_JS = r"""
 () => {
     const r = window.Runner.instance_;
@@ -402,13 +473,7 @@ EXPAND_JS = r"""
 }
 """
 
-# Живой показ. ВАЖНО, почему не просто "дать игре играть самой":
-# сеть обучалась с замороженными часами и фиксированным шагом
-# dt = 1000/60. Если показать её с настоящими часами, динамика другая:
-# та же сеть проходит 174 препятствия при обучении и падает на первом
-# кактусе в реальном времени. Поэтому часы остаются замороженными, но
-# шаг делается по настоящему requestAnimationFrame: один кадр физики на
-# один кадр экрана. Внешне это ровно как играет живой человек - 60 fps.
+
 DEMO_START_JS = r"""
 (args) => {
     const net = args.net;
@@ -563,6 +628,7 @@ class Worker:
         self.page = None
         self.episodes = 0
         self.frames = 0
+        self.episodes_on_page = 0
 
     async def relaunch(self) -> None:
         """Поднимает упавший браузер, чтобы обучение не остановилось."""
@@ -587,10 +653,12 @@ class Worker:
             "killLoop": True,
             "freezeClock": True,
             "stubDrawing": not DRAW_WHILE_TRAINING,
+            "muteSound": True,
             "clearTime": 500,
         })
         if status != "OK":
             raise RuntimeError(f"страница {self.index}: игра не готова")
+        self.episodes_on_page = 0
         return page
 
     async def ensure_page(self):
@@ -602,12 +670,14 @@ class Worker:
         return self.page
 
     async def close_page(self) -> None:
-        if self.page is not None:
-            try:
-                await self.page.close()
-            except Exception:
-                pass
-            self.page = None
+        page, self.page = self.page, None
+        if page is None:
+            return
+        try:
+            # Если рендерер завис в длинном JS, close() может не вернуться.
+            await asyncio.wait_for(page.close(), timeout=10.0)
+        except Exception:  # noqa: BLE001
+            pass
 
     async def play(self, net: dict, label: str) -> dict:
         """Один забег. При сбое страница пересоздаётся и попытка повторяется."""
@@ -615,16 +685,40 @@ class Worker:
         for _ in range(2):
             try:
                 page = await self.ensure_page()
-                result = await asyncio.wait_for(
-                    page.evaluate(RUN_EPISODE_JS, {
-                        "net": net,
-                        "maxFrames": MAX_STEPS,
-                        "label": label,
-                    }),
-                    timeout=EPISODE_TIMEOUT,
-                )
+                await page.evaluate(START_EPISODE_JS, {
+                    "net": net,
+                    "label": label,
+                })
+                # Гоним забег порциями. Это не меняет физику или fitness:
+                # просто браузер чаще возвращает управление и успевает
+                # освобождать память между вызовами.
+                total_frames = 0
+                result = None
+                deadline = time.monotonic() + EPISODE_TIMEOUT
+                chunk = max(1, int(CHUNK_FRAMES))
+                while total_frames < MAX_STEPS:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError(
+                            f"забег дольше {EPISODE_TIMEOUT:.0f} с")
+                    budget = min(chunk, MAX_STEPS - total_frames)
+                    result = await asyncio.wait_for(
+                        page.evaluate(RUN_CHUNK_JS, budget),
+                        timeout=min(CHUNK_TIMEOUT, remaining),
+                    )
+                    total_frames += int(result["frames"])
+                    if result["crashed"] or int(result["frames"]) <= 0:
+                        break
+                if result is None:
+                    raise RuntimeError("забег не выполнился")
+                result["frames"] = total_frames
                 self.episodes += 1
-                self.frames += int(result["frames"])
+                self.frames += total_frames
+                self.episodes_on_page += 1
+                # Периодически отдаём страницу сборщику мусора целиком.
+                if (PAGE_RECYCLE_EPISODES
+                        and self.episodes_on_page >= PAGE_RECYCLE_EPISODES):
+                    await self.close_page()
                 return result
             except Exception as error:  # noqa: BLE001 - нужен любой сбой страницы
                 last_error = error
@@ -742,6 +836,16 @@ def build_config() -> "neat.Config":
     )
 
 
+def rebase_node_indexer(config, population) -> None:
+
+    max_node = max(
+        (max(genome.nodes) for genome in population.population.values()
+         if genome.nodes),
+        default=config.genome_config.num_outputs - 1,
+    )
+    config.genome_config.node_indexer = count(max_node + 1)
+
+
 # --------------------------------------------------------------------------
 # Браузеры
 # --------------------------------------------------------------------------
@@ -766,12 +870,25 @@ def show_args() -> list:
 
 
 async def launch_browsers(playwright, count: int):
-    async def one(index: int):
-        return await playwright.chromium.launch(
-            channel="chrome", headless=HEADLESS, args=worker_args(index)
-        )
+    """Запускает браузеры по очереди и убирает уже открытые при сбое.
 
-    return await asyncio.gather(*(one(i) for i in range(count)))
+    gather здесь опасен: если один launch упадёт, остальные браузеры
+    останутся висеть без ссылок и продолжат занимать память.
+    """
+    browsers = []
+    try:
+        for index in range(count):
+            browsers.append(await playwright.chromium.launch(
+                channel="chrome", headless=HEADLESS, args=worker_args(index)
+            ))
+    except Exception:
+        for browser in browsers:
+            try:
+                await browser.close()
+            except Exception:  # noqa: BLE001
+                pass
+        raise
+    return browsers
 
 
 async def open_workers(playwright, browsers):
@@ -790,9 +907,11 @@ async def train(playwright) -> None:
     config = build_config()
     if LOAD_MODEL and os.path.exists(CHECKPOINT_FILE):
         population = neat.Checkpointer.restore_checkpoint(CHECKPOINT_FILE, config)
+        rebase_node_indexer(config, population)
         print(f"Продолжаем с сохранения, поколение {population.generation}.")
     else:
         population = neat.Population(config)
+        rebase_node_indexer(config, population)
         print("Создана новая популяция нейросетей.")
 
     if population.generation >= GENERATIONS:
@@ -800,12 +919,6 @@ async def train(playwright) -> None:
         print("Увеличьте GENERATIONS или удалите neat-checkpoint.pkl, "
               "чтобы начать с нуля.")
         return
-
-    print(f"Запускаю браузеры: {GAMES} шт., Chrome"
-          f"{' (без окон)' if HEADLESS else ''}.")
-    browsers = await launch_browsers(playwright, GAMES)
-    workers = await open_workers(playwright, browsers)
-    print("Браузеры готовы. Начинаем обучение.")
 
     # Рекорд храним отдельно от популяции: чекпоинт его не сохраняет.
     # Важно: копируем геном, иначе его fitness перезапишется при
@@ -824,11 +937,20 @@ async def train(playwright) -> None:
                   f"(шагов {best_steps})")
 
     show_window = ShowWindow()
-    if SHOW_EVERY:
-        print(f"Показ рекордсмена: каждые {SHOW_EVERY} поколений, "
-              f"по {SHOW_RUNS} забегов.")
+    browsers = []
+    workers = []
 
+    print(f"Запускаю браузеры: {GAMES} шт., Chrome"
+          f"{' (без окон)' if HEADLESS else ''}.")
     try:
+        browsers = await launch_browsers(playwright, GAMES)
+        workers = await open_workers(playwright, browsers)
+        print("Браузеры готовы. Начинаем обучение.")
+
+        if SHOW_EVERY:
+            print(f"Показ рекордсмена: каждые {SHOW_EVERY} поколений, "
+                  f"по {SHOW_RUNS} забегов.")
+
         while population.generation < GENERATIONS:
             generation = population.generation
             started = time.perf_counter()
@@ -874,10 +996,7 @@ async def train(playwright) -> None:
                         title=f"поколение {generation + 1}",
                     )
 
-            # Воспроизводство - ровно как в Population.run().
-            # reproduce() может упасть, если видов стало больше, чем
-            # позволяет pop_size при текущем min_species_size. Раньше это
-            # убивало весь забег обучения - теперь вид просто чистится.
+            
             try:
                 population.population = population.reproduction.reproduce(
                     population.config,
@@ -907,32 +1026,45 @@ async def train(playwright) -> None:
             )
             population.generation = generation + 1
 
+            # neat-python копит пары родителей в ancestors и никогда их не
+            # читает. На длинном обучении это медленно растущая память.
+            ancestors = getattr(population.reproduction, "ancestors", None)
+            if ancestors is not None:
+                ancestors.clear()
+
+        if best_ever is not None and SHOW_FINAL:
+            # Закрываем невидимые браузеры обучения, чтобы не мешали показу.
+            for browser in browsers:
+                try:
+                    await browser.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            print("\nПоказываю чему научился лучший динозавр.")
+            await show_window.show(
+                playwright, config, best_ever,
+                runs=FINAL_RUNS,
+                title="итог",
+            )
+
     except KeyboardInterrupt:
         print("\nОстановлено пользователем.")
 
-    frames = sum(worker.frames for worker in workers)
-    episodes = sum(worker.episodes for worker in workers)
-    print(f"\nВсего забегов: {episodes}, кадров: {frames:,}".replace(",", " "))
-    if best_ever is not None:
-        print(f"Лучший результат за всё время: {best_score:.0f} "
-              f"(шагов {best_steps})")
+    finally:
+        # Сбой на любом этапе не должен оставлять Chrome-процессы жить
+        # после завершения Python: иначе следующие запуски копят память.
+        frames = sum(worker.frames for worker in workers)
+        episodes = sum(worker.episodes for worker in workers)
+        print(f"\nВсего забегов: {episodes}, кадров: {frames:,}".replace(",", " "))
+        if best_ever is not None:
+            print(f"Лучший результат за всё время: {best_score:.0f} "
+                  f"(шагов {best_steps})")
 
-    # Закрываем невидимые браузеры обучения, чтобы не мешали показу.
-    for browser in browsers:
-        try:
-            await browser.close()
-        except Exception:  # noqa: BLE001
-            pass
-
-    if best_ever is not None and SHOW_FINAL:
-        print("\nПоказываю чему научился лучший динозавр.")
-        await show_window.show(
-            playwright, config, best_ever,
-            runs=FINAL_RUNS,
-            title="итог",
-        )
-
-    await show_window.close()
+        for browser in browsers:
+            try:
+                await browser.close()
+            except Exception:  # noqa: BLE001
+                pass
+        await show_window.close()
 
 
 # --------------------------------------------------------------------------
@@ -940,12 +1072,7 @@ async def train(playwright) -> None:
 # --------------------------------------------------------------------------
 
 async def open_game_page(playwright, width: int = 800, height: int = 400):
-    """Открывает Chrome с игрой в том же режиме, что и обучение.
-
-    killLoop + freezeClock обязательны: сеть обучалась именно в таком
-    режиме, и при реальных часах её поведение меняется (падает на первом
-    кактусе). Отрисовка остаётся включённой, чтобы забег было видно.
-    """
+    
     browser = await playwright.chromium.launch(
         channel="chrome", headless=False, args=show_args()
     )
@@ -1032,11 +1159,7 @@ async def demo(playwright) -> None:
 
 
 class ShowWindow:
-    """Одно окно показа, которое живёт всё обучение и не мельтешит.
-
-    Пересоздавать окно на каждой демонстрации плохо: Chrome успевает
-    закрыться раньше, чем Playwright закончит evaluate, и забег теряется.
-    """
+    
 
     def __init__(self) -> None:
         self.browser = None
@@ -1107,7 +1230,7 @@ async def check(playwright) -> None:
 
     print("Проверка: 1 браузер, 1 забег случайной сети.")
     browsers = await launch_browsers(playwright, 1)
-    worker = Worker(0, browsers[0])
+    worker = Worker(0, browsers[0], playwright)
     try:
         net = genome_to_net(genome, config)
         started = time.perf_counter()
