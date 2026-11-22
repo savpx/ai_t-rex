@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import gzip
+import itertools
 import os
 import pickle
 import random
@@ -20,12 +21,16 @@ if hasattr(sys.stdout, "reconfigure"):
 TRAIN_MODE = False        # True — обучение, False — только показать лучшего
 LOAD_MODEL = True       # True — продолжить с neat-checkpoint.pkl
 SAVE_MODEL = True        # сохранять чекпоинт и лучший геном
-GENERATIONS = 100        # сколько поколений обучить
-GAMES = 15                # сколько окон Chrome открыть для обучения
+GENERATIONS = 300        # сколько поколений обучить
+GAMES = 25                # сколько окон Chrome открыть для обучения
 HEADLESS = True         # True — без окон (не видно, но быстрее)
 RUN_SECONDS = 2400          # предел одного забега, сек (0 — без предела)
 CHECKPOINT_EVERY = 1     # чекпоинт после каждого забега (0 — только в конце поколения)
 OBSTACLE_BONUS = 150.0   # премия к fitness за пройденное препятствие
+DUCK_BONUS = 1000.0      # премия за птеродактиля, пройденного в приседе
+DUCK_REQUIRED_BONUS = 5000.0  # дополнительно за среднего птеродактиля
+                              # (y=75), которого нельзя перепрыгнуть
+FAIR_COURSES = True      # все геномы поколения играют одну и ту же трассу
 SHOW_FINAL = True        # показать лучшего после обучения
 FINAL_RUNS = 3           # сколько забегов показать в финале
 
@@ -87,8 +92,19 @@ SETUP_JS = r"""
     let net = null;
     let label = "";
     let passed = 0;
+    let ducked = 0;
+    let duckedRequired = 0;
     let frame = 0;
     let nextUpdate = 0;
+
+    // Детерминированный ГПСЧ: все геномы поколения играют одну трассу.
+    const nativeRandom = Math.random;
+    const mulberry32 = (a) => () => {
+        a |= 0; a = a + 0x6D2B79F5 | 0;
+        let t = Math.imul(a ^ a >>> 15, 1 | a);
+        t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+        return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
 
     const distance = () => {
         const raw = r.distanceRan || 0;
@@ -96,6 +112,8 @@ SETUP_JS = r"""
     };
 
     // 12 сенсоров; порядок совпадает с num_inputs в neat_config.txt.
+    // Сенсор 6 — приседание. Прыжок виден по высоте (сенсор 10) и
+    // по сенсору 11, поэтому старые геномы не меняют поведение.
     const sense = () => {
         const t = r.tRex;
         const obs = r.horizon.obstacles;
@@ -113,7 +131,7 @@ SETUP_JS = r"""
             a ? Math.min(1, a.yPos / 150) : 0,
             a ? Math.min(1, a.typeConfig.height / 60) : 0,
             type === "CACTUS_SMALL" ? 1 : 0,
-            type === "CACTUS_LARGE" ? 1 : 0,
+            t.ducking ? 1 : 0,
             type === "PTERODACTYL" ? 1 : 0,
             b ? Math.min(1, Math.max(0, (b.xPos - t.xPos) / 400)) : 1,
             a ? Math.min(1, a.gap / 400) : 1,
@@ -148,10 +166,28 @@ SETUP_JS = r"""
     };
 
     const track = () => {
+        const t = r.tRex;
         for (const o of r.horizon.obstacles) {
-            if (!o.__passed && o.xPos + o.width < r.tRex.xPos) {
+            // Запоминаем присед, пока птеродактиль ещё пересекается с
+            // динозавром. Встать безопасно можно раньше, чем снаряд
+            // полностью уедет за левый край, поэтому проверка только
+            // в момент __passed пропускала настоящие нырки.
+            if (o.typeConfig.type === "PTERODACTYL" && t.ducking &&
+                o.xPos < t.xPos + t.config.WIDTH &&
+                o.xPos + o.width > t.xPos) {
+                o.__ducked = true;
+                // Средний птеродактиль (yPos=75) нельзя перепрыгнуть:
+                // его проходит только присед. Низкий (yPos=100) наоборот
+                // надо перепрыгивать, присед от него не спасает.
+                if (Math.abs(o.yPos - 75) <= 5) o.__duckRequired = true;
+            }
+            if (!o.__passed && o.xPos + o.width < t.xPos) {
                 o.__passed = true;
                 passed++;
+                if (o.__ducked) {
+                    ducked++;
+                    if (o.__duckRequired) duckedRequired++;
+                }
             }
         }
     };
@@ -198,6 +234,10 @@ SETUP_JS = r"""
         r.time = performance.now();
         r.distanceMeter.reset(0);
         r.horizon.reset();
+        // Horizon.reset() не чистит историю типов: без этого новый
+        // забег начинается с «хвостом» предыдущего и трассы геномов
+        // внутри поколения перестают быть одинаковыми.
+        r.horizon.obstacleHistory = [];
         r.tRex.reset();
         r.tRex.xPos = r.tRex.config.START_X_POS;
         r.tRex.yPos = r.tRex.groundYPos;
@@ -206,6 +246,8 @@ SETUP_JS = r"""
         r.invert(true);
         r.clearCanvas();
         passed = 0;
+        ducked = 0;
+        duckedRequired = 0;
         frame = 0;
         nextUpdate = 0;
         document.title = label + " · 0 · 0";
@@ -221,6 +263,8 @@ SETUP_JS = r"""
                     n.act + "/" + n.agg);
             }
         }
+        Math.random = (data.seed === null || data.seed === undefined)
+            ? nativeRandom : mulberry32(data.seed >>> 0);
         reset();
         return true;
     };
@@ -232,6 +276,8 @@ SETUP_JS = r"""
             distance: distance(),
             raw: r.distanceRan || 0,
             passed: passed,
+            ducked: ducked,
+            ducked_required: duckedRequired,
             speed: r.currentSpeed,
         };
     };
@@ -340,13 +386,15 @@ class Worker:
         self.browser = None
         self.page = None
 
-    async def play(self, net, label, seconds):
+    async def play(self, net, label, seconds, seed=None):
         """Один забег в реальном времени. При сбое окно пересоздаётся."""
         last_error = None
         for _ in range(2):
             try:
                 page = await self.ensure()
-                await page.evaluate(START_JS, {"net": net, "label": label})
+                await page.evaluate(
+                    START_JS, {"net": net, "label": label, "seed": seed}
+                )
                 deadline = time.monotonic() + seconds if seconds else None
                 while True:
                     await asyncio.sleep(POLL_SECONDS)
@@ -386,6 +434,10 @@ async def evaluate(config, workers, genomes, generation, on_finish=None):
             flush=True,
         )
 
+    course_seed = None
+    if FAIR_COURSES:
+        course_seed = (generation * 2654435761 + 0x9E3779B9) & 0xFFFFFFFF
+
     queue = asyncio.Queue()
     for item in genomes:
         if item[1].fitness is None:
@@ -400,11 +452,19 @@ async def evaluate(config, workers, genomes, generation, on_finish=None):
                 return
             try:
                 net = genome_to_net(genome, config)
-                stats = await worker.play(net, f"#{gid}", RUN_SECONDS)
+                stats = await worker.play(
+                    net, f"#{gid}", RUN_SECONDS, course_seed
+                )
+                ducked = int(stats.get("ducked", 0))
+                ducked_required = int(stats.get("ducked_required", 0))
                 genome.fitness = float(
                     stats["raw"] + OBSTACLE_BONUS * stats["passed"]
+                    + DUCK_BONUS * ducked
+                    + DUCK_REQUIRED_BONUS * ducked_required
                 )
                 genome.passed = int(stats["passed"])
+                genome.ducked = ducked
+                genome.ducked_required = ducked_required
                 # steps — это ровно счётчик из правого верхнего угла игры.
                 # Имя не должно совпадать с методом genome.distance() в NEAT.
                 genome.steps = float(stats["distance"])
@@ -413,11 +473,14 @@ async def evaluate(config, workers, genomes, generation, on_finish=None):
                     f"  [Поколение {generation + 1}] {done}/{total} | "
                     f"геном #{gid:<4} | шаги {stats['distance']:>8.0f} | "
                     f"препятствий {stats['passed']:>4} | "
+                    f"нырков {ducked:>4} (обяз. {ducked_required:>3}) | "
                     f"fitness {genome.fitness:>10.0f}",
                     flush=True,
                 )
             except Exception as error:
                 genome.fitness = 0.0
+                genome.ducked = 0
+                genome.ducked_required = 0
                 done += 1
                 print(
                     f"  [Поколение {generation + 1}] {done}/{total} | "
@@ -454,7 +517,9 @@ def save_best(genome):
         print(
             f"  Сохранён лучший геном: {os.path.basename(BEST_FILE)} "
             f"(fitness {float(getattr(genome, 'fitness', 0) or 0):.0f}, "
-            f"шаги {float(getattr(genome, 'steps', 0) or 0):.0f})",
+            f"шаги {float(getattr(genome, 'steps', 0) or 0):.0f}, "
+            f"нырков {int(getattr(genome, 'ducked', 0) or 0)}, "
+            f"обязательных {int(getattr(genome, 'ducked_required', 0) or 0)})",
             flush=True,
         )
     except Exception as error:
@@ -469,6 +534,13 @@ def save_best(genome):
 
 def save_checkpoint(population, generation):
     temp = CHECKPOINT_FILE + ".tmp"
+    # itertools.count не кладём в файл: на Python 3.14 это перестанет
+    # поддерживаться. При загрузке счётчик всё равно восстановит
+    # sync_node_indexer().
+    node_indexer = getattr(
+        population.config.genome_config, "node_indexer", None
+    )
+    population.config.genome_config.node_indexer = None
     try:
         with gzip.open(temp, "wb", compresslevel=5) as handle:
             pickle.dump(
@@ -482,6 +554,7 @@ def save_checkpoint(population, generation):
     except Exception as error:
         print(f"  Не удалось сохранить чекпоинт: {error}", flush=True)
     finally:
+        population.config.genome_config.node_indexer = node_indexer
         if os.path.exists(temp):
             try:
                 os.remove(temp)
@@ -505,9 +578,76 @@ def build_config():
 # Обучение
 # --------------------------------------------------------------------------
 
-def next_generation(population):
+def sync_node_indexer(population):
+    """Не даёт новым скрытым узлам совпасть с уже существующими ID.
+
+    После restore_checkpoint у нового конфига node_indexer пустой, а в
+    популяции уже есть узлы с большими номерами. Без синхронизации
+    mutate_add_node может упасть на assert.
+    """
+    max_node = max(
+        (max(genome.nodes, default=-1)
+         for genome in population.population.values()),
+        default=-1,
+    )
+    start = max(population.config.genome_config.num_outputs, max_node + 1)
+    population.config.genome_config.node_indexer = itertools.count(start)
+
+
+def genome_signature(genome):
+    """Структура генома без fitness — для поиска дубликатов."""
+    return (
+        tuple(sorted(
+            (key, round(node.bias, 6), round(node.response, 6),
+             node.activation, node.aggregation)
+            for key, node in genome.nodes.items()
+        )),
+        tuple(sorted(
+            (key, round(conn.weight, 6), conn.enabled)
+            for key, conn in genome.connections.items()
+        )),
+    )
+
+
+def inject_best(population, best):
+    """Возвращает рекордный геном в популяцию (глобальный элитизм)."""
+    if best is None or best.fitness is None:
+        return False
+    signature = genome_signature(best)
+    if any(
+        genome_signature(genome) == signature
+        for genome in population.population.values()
+    ):
+        return False
+
+    clone = copy.deepcopy(best)
+    try:
+        clone.key = next(population.reproduction.genome_indexer)
+    except Exception:
+        clone.key = max(population.population, default=0) + 1
+
+    if population.population:
+        # Убираем худшего по fitness, а не геном с максимальным ключом:
+        # max(key) удалял случайного нового потомка, а слабейший оставался.
+        def rank(genome):
+            # Известный плохой геном хуже неизвестного потомка.
+            if genome.fitness is None:
+                return (1, 0.0)
+            return (0, genome.fitness)
+
+        victim = min(
+            population.population,
+            key=lambda key: rank(population.population[key]),
+        )
+        population.population.pop(victim, None)
+    population.population[clone.key] = clone
+    return True
+
+
+def next_generation(population, best=None):
     """Создаёт новое поколение так же, как population.run в neat-python."""
     generation = population.generation
+    sync_node_indexer(population)
     try:
         population.population = population.reproduction.reproduce(
             population.config,
@@ -530,6 +670,9 @@ def next_generation(population):
             population.config.genome_config,
             population.config.pop_size,
         )
+    if inject_best(population, best):
+        print("  Рекордный геном возвращён в популяцию.", flush=True)
+    sync_node_indexer(population)
     population.species.speciate(
         population.config, population.population, generation
     )
@@ -539,6 +682,8 @@ def next_generation(population):
     for genome in population.population.values():
         genome.fitness = None
         genome.passed = 0
+        genome.ducked = 0
+        genome.ducked_required = 0
         genome.steps = 0.0
     ancestors = getattr(population.reproduction, "ancestors", None)
     if ancestors is not None:
@@ -574,6 +719,8 @@ async def train(playwright):
     else:
         print("Предел забега отключён: если динозавр не разобьётся, "
               "поколение не закончится.")
+    if FAIR_COURSES:
+        print("Все геномы поколения играют одну и ту же трассу.")
     try:
         await asyncio.gather(*(worker.ensure() for worker in workers))
         total = len(population.population)
@@ -622,7 +769,9 @@ async def train(playwright):
                 f"Итог поколения {generation + 1}: "
                 f"лучший {leader.fitness:.0f} "
                 f"(шаги {getattr(leader, 'steps', 0):.0f}, "
-                f"препятствий {getattr(leader, 'passed', 0)}) | "
+                f"препятствий {getattr(leader, 'passed', 0)}, "
+                f"нырков {getattr(leader, 'ducked', 0)}, "
+                f"обязательных {getattr(leader, 'ducked_required', 0)}) | "
                 f"средний {mean:.0f} | рекорд {best_score:.0f} | "
                 f"{elapsed:.1f} мин",
                 flush=True,
@@ -630,7 +779,7 @@ async def train(playwright):
 
             if generation + 1 >= GENERATIONS:
                 break
-            next_generation(population)
+            next_generation(population, best)
             if SAVE_MODEL:
                 save_checkpoint(population, population.generation)
 
@@ -657,8 +806,11 @@ async def watch(playwright, genome, config, runs):
     record = float(getattr(genome, "fitness", 0) or 0)
     steps = float(getattr(genome, "steps", 0) or 0)
     obstacles = int(getattr(genome, "passed", 0) or 0)
+    ducked = int(getattr(genome, "ducked", 0) or 0)
+    ducked_required = int(getattr(genome, "ducked_required", 0) or 0)
     print(f"Лучший геном: fitness {record:.0f}, шаги {steps:.0f}, "
-          f"препятствий {obstacles}.")
+          f"препятствий {obstacles}, нырков {ducked} "
+          f"(обязательных {ducked_required}).")
     browser, page = await open_game(playwright, demo=True)
     print(f"Показ лучшего динозавра: забегов {runs}. "
           "Закройте окно или нажмите Ctrl+C, чтобы остановить.")
@@ -674,7 +826,9 @@ async def watch(playwright, genome, config, runs):
                     break
             print(
                 f"  Забег {run}: шаги {stats['distance']:.0f}, "
-                f"препятствий {stats['passed']}",
+                f"препятствий {stats['passed']}, "
+                f"нырков {stats.get('ducked', 0)} "
+                f"(обязательных {stats.get('ducked_required', 0)})",
                 flush=True,
             )
             await asyncio.sleep(1.0)
