@@ -16,7 +16,6 @@ if hasattr(sys.stdout, "reconfigure"):
 
 # --------------------------------------------------------------------------
 # Настройки
-# --------------------------------------------------------------------------
 
 TRAIN_MODE = False        # True — обучение, False — только показать лучшего
 LOAD_MODEL = True       # True — продолжить с neat-checkpoint.pkl
@@ -29,7 +28,6 @@ CHECKPOINT_EVERY = 1     # чекпоинт после каждого забег
 OBSTACLE_BONUS = 150.0   # премия к fitness за пройденное препятствие
 DUCK_BONUS = 1000.0      # премия за птеродактиля, пройденного в приседе
 DUCK_REQUIRED_BONUS = 5000.0  # дополнительно за среднего птеродактиля
-                              # (y=75), которого нельзя перепрыгнуть
 FAIR_COURSES = True      # все геномы поколения играют одну и ту же трассу
 SHOW_FINAL = True        # показать лучшего после обучения
 FINAL_RUNS = 3           # сколько забегов показать в финале
@@ -46,7 +44,6 @@ RECYCLE_AFTER = 100      # перезагружать страницу кажд�
 
 # --------------------------------------------------------------------------
 # Код, который живёт внутри страницы с игрой
-# --------------------------------------------------------------------------
 
 READY_JS = (
     "() => !!(window.Runner && window.Runner.instance_"
@@ -291,7 +288,6 @@ STATS_JS = "() => window.__stats()"
 
 # --------------------------------------------------------------------------
 # Геном NEAT -> описание сети для страницы
-# --------------------------------------------------------------------------
 
 def genome_to_net(genome, config):
     network = neat.nn.FeedForwardNetwork.create(genome, config)
@@ -314,7 +310,6 @@ def genome_to_net(genome, config):
 
 # --------------------------------------------------------------------------
 # Браузеры
-# --------------------------------------------------------------------------
 
 BASE_ARGS = [
     "--mute-audio",
@@ -422,7 +417,6 @@ class Worker:
 
 # --------------------------------------------------------------------------
 # Оценка поколения
-# --------------------------------------------------------------------------
 
 async def evaluate(config, workers, genomes, generation, on_finish=None):
     total = len(genomes)
@@ -495,7 +489,6 @@ async def evaluate(config, workers, genomes, generation, on_finish=None):
 
 # --------------------------------------------------------------------------
 # Сохранение и загрузка
-# --------------------------------------------------------------------------
 
 def load_best():
     if not os.path.exists(BEST_FILE):
@@ -534,9 +527,7 @@ def save_best(genome):
 
 def save_checkpoint(population, generation):
     temp = CHECKPOINT_FILE + ".tmp"
-    # itertools.count не кладём в файл: на Python 3.14 это перестанет
-    # поддерживаться. При загрузке счётчик всё равно восстановит
-    # sync_node_indexer().
+    
     node_indexer = getattr(
         population.config.genome_config, "node_indexer", None
     )
@@ -576,15 +567,8 @@ def build_config():
 
 # --------------------------------------------------------------------------
 # Обучение
-# --------------------------------------------------------------------------
 
 def sync_node_indexer(population):
-    """Не даёт новым скрытым узлам совпасть с уже существующими ID.
-
-    После restore_checkpoint у нового конфига node_indexer пустой, а в
-    популяции уже есть узлы с большими номерами. Без синхронизации
-    mutate_add_node может упасть на assert.
-    """
     max_node = max(
         (max(genome.nodes, default=-1)
          for genome in population.population.values()),
@@ -627,10 +611,7 @@ def inject_best(population, best):
         clone.key = max(population.population, default=0) + 1
 
     if population.population:
-        # Убираем худшего по fitness, а не геном с максимальным ключом:
-        # max(key) удалял случайного нового потомка, а слабейший оставался.
         def rank(genome):
-            # Известный плохой геном хуже неизвестного потомка.
             if genome.fitness is None:
                 return (1, 0.0)
             return (0, genome.fitness)
@@ -797,7 +778,6 @@ async def train(playwright):
 
 # --------------------------------------------------------------------------
 # Показ лучшего в реальном времени
-# --------------------------------------------------------------------------
 
 async def watch(playwright, genome, config, runs):
     if genome is None:
@@ -843,7 +823,6 @@ async def watch(playwright, genome, config, runs):
 
 # --------------------------------------------------------------------------
 # Точка входа
-# --------------------------------------------------------------------------
 
 async def run(playwright):
     if not TRAIN_MODE:
@@ -877,7 +856,7 @@ def main():
         asyncio.run(main_async())
     except KeyboardInterrupt:
         print("\nПрервано.")
-
-
+        
+        
 if __name__ == "__main__":
     main()
